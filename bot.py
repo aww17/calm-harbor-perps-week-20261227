@@ -31,11 +31,14 @@ fresh tag, up to four halvings.
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -65,30 +68,50 @@ def log(msg: str) -> None:
 
 def http_json(url: str, payload=None, key: str | None = None):
     data = None if payload is None else json.dumps(payload).encode()
-    headers = {"Accept": "application/json", "User-Agent": UA}
+    headers = {"Accept": "application/json", "User-Agent": UA,
+               "Accept-Encoding": "gzip"}
     if data is not None:
         headers["Content-Type"] = "application/json"
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    req = urllib.request.Request(url, data=data, headers=headers,
-                                 method="POST" if data is not None else "GET")
-    # Public price endpoints occasionally drop a connection; a week-long
-    # bot should ride over that instead of skipping a whole cycle.
-    # HTTPError (a real refusal) is never retried here.
+    # The egress proxy truncates urllib responses (IncompleteRead) often
+    # enough to kill whole cycles; curl rides the same proxy reliably.
+    # Prefer curl, fall back to urllib. Retrying an order POST is safe:
+    # the same client_order_id replays instead of double-filling.
     last_exc: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(6):
         try:
+            if shutil.which("curl"):
+                cmd = ["curl", "-sS", "--http1.1", "--max-time", "30",
+                       "-H", "Accept: application/json",
+                       "-H", f"User-Agent: {UA}"]
+                if data is not None:
+                    cmd += ["-H", "Content-Type: application/json",
+                            "--data-binary", data.decode()]
+                if key:
+                    cmd += ["-H", f"Authorization: Bearer {key}"]
+                cmd.append(url)
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      timeout=40)
+                if proc.returncode != 0:
+                    raise ConnectionError(
+                        f"curl rc={proc.returncode}: {proc.stderr[:200]}")
+                return json.loads(proc.stdout)
+            req = urllib.request.Request(
+                url, data=data,
+                headers={**headers, "Accept-Encoding": "identity",
+                         "Connection": "close"},
+                method="POST" if data is not None else "GET")
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             if exc.code != 429:
                 raise
-            # Rate limited: back off instead of hammering. Retrying an
-            # order POST is safe — the same client_order_id replays.
             last_exc = exc
             time.sleep(15 * (attempt + 1))
         except (urllib.error.URLError, ConnectionError, TimeoutError,
-                http.client.HTTPException) as exc:
+                http.client.HTTPException, json.JSONDecodeError,
+                subprocess.TimeoutExpired) as exc:
             last_exc = exc
             time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"request failed after retries: {last_exc!r}")
